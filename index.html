@@ -565,6 +565,7 @@ async function send(){
   history.push({ role:'user', content:text, t:Date.now() });
   addBubble('user', text);
   store.set('kb_chat', history);
+  schedulePush();
   bearReply();
 }
 
@@ -594,6 +595,7 @@ function sendImage(dataURL){
   history.push({ role:'user', content:'[图片]', img: dataURL, t:Date.now() });
   addBubble('user', '[图片]', null, dataURL);
   store.set('kb_chat', history);
+  schedulePush();
   bearReply();
 }
 
@@ -612,16 +614,16 @@ async function bearReply(){
       const parts = reply.split('|||').map(s=>s.trim()).filter(Boolean)
         .filter(p => p.length > 2 || OK_SHORT.includes(p))
         .slice(0,3);
-      if(parts.length === 0){ addBubble('bear', '……'); history.push({role:'bear', content:'……', t:Date.now()}); store.set('kb_chat', history); return; }
+      if(parts.length === 0){ addBubble('bear', '……'); history.push({role:'bear', content:'……', t:Date.now()}); store.set('kb_chat', history); schedulePush(); return; }
       parts.forEach((p, i)=>{
         setTimeout(()=>{
           history.push({ role:'bear', content:p, t:Date.now() });
           addBubble('bear', p);
           store.set('kb_chat', history);
           if(i === parts.length-1){ gainAff(parts.join('')); maybeUpdateMemory(); }
+          schedulePush();
         }, i * 1000);
       });
-      schedulePush();
     }, wait);
   }catch(e){
     showTyping(false); btn.disabled = false;
@@ -709,6 +711,10 @@ function maybeUpdateMemory(force=false){
 /* ===== 云同步（GitHub Gist）===== */
 let syncTimer = null;
 let syncBusy = false;
+let syncPullRequested = false;
+let syncRevision = 0;
+let syncRetryDelay = 8000;
+const SYNC_PENDING_KEY = 'kb_sync_pending_v1';
 let syncConflictNotified = false;
 const SYNC_LOCK_KEY = 'kb_sync_conflict_lock_v2';
 function syncLocked(){ return store.get(SYNC_LOCK_KEY, false) === true; }
@@ -743,86 +749,166 @@ function isChatPrefix(shorter, longer){
   if(!Array.isArray(shorter) || !Array.isArray(longer) || shorter.length > longer.length) return false;
   return shorter.every((m,i)=>{
     const n=longer[i];
-    return n && m.role===n.role && m.content===n.content && Number(m.t||0)===Number(n.t||0);
+    return n && m.role===n.role && m.content===n.content && Number(m.t||0)===Number(n.t||0) && (m.img||'')===(n.img||'');
   });
 }
 function syncConflict(message){
   store.set(SYNC_LOCK_KEY, true);
   clearTimeout(syncTimer);
+  syncTimer = null;
   syncStatus(message + '；自动同步已锁定（本地数据未覆盖）。请导出两端备份');
   if(!syncConflictNotified){
     addSys('⚠️ 云端与本地历史不同，自动同步已锁定；聊天仍可继续，暂不上传或覆盖。');
     syncConflictNotified = true;
   }
 }
-async function syncPull(){
-  if(!settings.token || syncLocked() || syncBusy) return;
-  syncBusy = true;
-  const pullFile = syncFilename();
-  try{
-    if(!settings.gistId){
-      const gists = await gistRequest('GET', '/gists');
-      const found = (gists || []).filter(g => g.files && g.files[syncFilename()]).sort((a,b)=>new Date(b.updated_at||0)-new Date(a.updated_at||0))[0];
-      if(found){ settings.gistId = found.id; store.set('kb_settings', settings); }
-      else { syncStatus('还没有云端备份，聊一句后会自动创建'); return; }
-    }
-    const id = settings.gistId;
-    const d = await directReadRemote(id, pullFile);
-    if(id !== settings.gistId || pullFile !== syncFilename() || syncLocked()) return;
-    const relation = syncHistoryRelation(history, d.history);
-    if(relation === 'conflict'){
-      syncConflict('云端记录与本地不一致');
-    } else if(relation === 'remote'){
-      saveSyncedStory(id, d);
-      syncStatus('已从云端接收 ' + d.history.length + ' 条聊天');
-    } else if(relation === 'local'){
-      syncStatus('本机有待上传的聊天，可在设置里补传');
-    } else {
-      syncStatus('聊天已一致（' + history.length + ' 条）');
-    }
-  }catch(e){ syncStatus('同步失败：' + e.message); }
-  finally { syncBusy = false; }
+function sameStoryDetails(remote){
+  const local = collectData();
+  const cloudSettings = {...local.settings, ...remote.settings};
+  if(cloudSettings.memoryV2) cloudSettings.memoryV2 = normalizeMemoryV2(cloudSettings.memoryV2);
+  return Number(local.aff.pts) === Number(remote.aff.pts) &&
+    JSON.stringify(local.diaries) === JSON.stringify(remote.diaries ?? local.diaries) &&
+    Object.keys(local.settings).every(key =>
+      JSON.stringify(local.settings[key]) === JSON.stringify(cloudSettings[key]));
 }
+
+function retryPush(delay){
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  if(settings.token && !syncLocked() && navigator.onLine !== false){
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      void syncPush();
+    }, delay);
+  }
+}
+
+function finishSync(){
+  syncBusy = false;
+  if(syncPullRequested){
+    syncPullRequested = false;
+    if(!document.hidden) void syncPull();
+  }
+}
+
+async function syncPull(){
+  if(!settings.token || syncLocked()) return;
+  if(syncBusy){ syncPullRequested = true; return; }
+  await syncAutomatically(false);
+}
+
 async function syncPush(){
-  if(!settings.token || syncLocked() || syncBusy) return;
+  if(!settings.token || syncLocked()) return;
+  if(syncBusy){ retryPush(1000); return; }
+  await syncAutomatically(true);
+}
+
+async function syncAutomatically(upload){
   syncBusy = true;
+  const token = settings.token;
+  const filename = syncFilename();
+  let id = settings.gistId;
+  const configurationMatches = () =>
+    token === settings.token && filename === syncFilename() && id === settings.gistId && !syncLocked();
   try{
-    let data;
-    const id = settings.gistId;
-    const filename = syncFilename();
     if(!id){
-      data = collectData();
-      if(!data.history.length) return;
-      const g = await gistRequest('POST', '/gists', { description:'bear-chat backup', public:false, files:{ [filename]: { content: JSON.stringify(data) } } });
-      if(!g.id) throw new Error('新建云端备份失败');
-      settings.gistId = g.id;
-      store.set('kb_settings', settings);
-    } else {
-      const remote = await directReadRemote(id, filename);
-      if(id !== settings.gistId || filename !== syncFilename() || syncLocked()) return;
-      const relation = syncHistoryRelation(history, remote.history);
-      if(relation === 'conflict'){
-        syncConflict('云端有本地尚未包含的聊天');
+      const gists = await gistRequest('GET', '/gists');
+      if(!configurationMatches()) return;
+      const found = (gists || []).filter(g => g.files?.[filename])
+        .sort((a,b) => new Date(b.updated_at || 0) - new Date(a.updated_at || 0))[0];
+      if(found){
+        id = settings.gistId = found.id;
+        store.set('kb_settings', settings);
+      } else if(!upload){
+        syncStatus('还没有云端备份，聊一句后会自动创建');
         return;
       }
-      if(relation === 'remote'){
-        saveSyncedStory(id, remote);
-        syncStatus('已从云端接收 ' + remote.history.length + ' 条聊天');
-        return;
-      }
-      // 同样的聊天也可能有来自另一台设备的日记或记忆更新。
-      if(relation === 'same' && Number(remote.updatedAt) > Number(store.get('kb_sync_at', 0))){
-        syncStatus('聊天已一致，云端另有更新；可在设置里核对后接收');
-        return;
-      }
-      data = collectData();
-      if(!data.history.length) return;
-      await gistRequest('PATCH', '/gists/'+id, { files:{ [filename]: { content: JSON.stringify(data) } } });
     }
-    store.set('kb_sync_at', data.updatedAt);
+
+    let remote = null;
+    if(id){
+      remote = await directReadRemote(id, filename);
+      if(!configurationMatches()) return;
+      const relation = syncHistoryRelation(history, remote.history);
+      const pending = store.get(SYNC_PENDING_KEY, false);
+      const remoteTime = Number(remote.updatedAt) || 0;
+      const lastSync = Number(store.get('kb_sync_at', 0)) || 0;
+      const remoteNewer = remoteTime > lastSync;
+
+      if(relation === 'conflict'){
+        syncConflict('本机与云端都有独有聊天');
+        return;
+      }
+
+      if(relation === 'remote' || remoteNewer){
+        const sameDetails = sameStoryDetails(remote);
+        if(!sameDetails && (pending || relation === 'local')){
+          syncConflict('本机有待同步的修改，云端也有不同的更新');
+          return;
+        }
+        if(relation !== 'local' && !(relation === 'same' && sameDetails)){
+          saveSyncedStory(id, remote);
+          syncStatus('已从云端接收 ' + history.length + ' 条聊天及故事资料');
+          return;
+        }
+        if(relation === 'same'){
+          markSynced(remoteTime, syncRevision);
+          syncStatus('聊天和故事资料已一致（' + history.length + ' 条）');
+          return;
+        }
+      }
+
+      if(relation === 'same' && !pending){
+        syncStatus('聊天已一致（' + history.length + ' 条）');
+        return;
+      }
+      if(!upload){
+        if(relation === 'local') store.set(SYNC_PENDING_KEY, true);
+        if(!syncTimer) retryPush(250);
+        syncStatus('本机有更新，等待上传');
+        return;
+      }
+    }
+
+    if(!upload || !history.length) return;
+    const revision = syncRevision;
+    const data = collectData();
+    data.updatedAt = Math.max(data.updatedAt, (Number(remote?.updatedAt) || 0) + 1);
+    const files = {[filename]: {content: JSON.stringify(data)}};
+    if(id){
+      await gistRequest('PATCH', '/gists/' + id, {files});
+      if(!configurationMatches()) return;
+    } else {
+      const gist = await gistRequest('POST', '/gists', {description:'bear-chat backup', public:false, files});
+      if(!configurationMatches()) return;
+      if(!gist.id) throw new Error('新建云端备份失败');
+      settings.gistId = gist.id;
+      store.set('kb_settings', settings);
+    }
+    markSynced(data.updatedAt, revision);
     syncStatus('已同步 ' + fmtTime(data.updatedAt));
-  }catch(e){ syncStatus('同步失败：' + e.message); }
-  finally { syncBusy = false; }
+  }catch(error){
+    if(!configurationMatches()) return;
+    const pending = store.get(SYNC_PENDING_KEY, false);
+    const authError = /^github (401|404)$/.test(error.message);
+    if(pending && !authError && (upload || !syncTimer)){
+      retryPush(syncRetryDelay);
+      syncRetryDelay = Math.min(syncRetryDelay * 2, 60000);
+    }
+    syncStatus('同步失败：' + error.message + (pending && !authError ? '；稍后重试上传' : ''));
+  }finally{
+    finishSync();
+  }
+}
+
+function markSynced(updatedAt, revision){
+  store.set('kb_sync_at', updatedAt);
+  syncRetryDelay = 8000;
+  if(revision === syncRevision){
+    store.set(SYNC_PENDING_KEY, false);
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
 }
 
 /* ===== 2026-11-03 定向恢复同步：一次性显式覆盖，不移除冲突检测 ===== */
@@ -868,7 +954,8 @@ function saveSyncedStory(id, data){
     kb_aff: data.aff,
     kb_settings: newSettings,
     kb_sync_at: Number(data.updatedAt) || Date.now(),
-    [SYNC_LOCK_KEY]: false
+    [SYNC_LOCK_KEY]: false,
+    [SYNC_PENDING_KEY]: false
   };
   if(Array.isArray(data.diaries)) values.kb_diaries = data.diaries;
   const keys = [...Object.keys(values), 'kb_memory_signature'];
@@ -885,6 +972,9 @@ function saveSyncedStory(id, data){
     }
     throw error;
   }
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  syncRetryDelay = 8000;
   settings = newSettings;
   history = data.history;
   aff = data.aff;
@@ -940,6 +1030,8 @@ async function safeSync(action){
     if(relation === 'remote' || !history.length) return;
     if(!confirm(summary + '以本机的聊天、好感度、记忆和日记更新当前云端备份？请先确认两端备份已保存。')) return;
     const data = collectData();
+    const revision = syncRevision;
+    data.updatedAt = Math.max(data.updatedAt, (Number(remote.updatedAt) || 0) + 1);
     const payload = JSON.stringify(data);
     const latest = await directReadRemote(id, filename);
     if(id !== settings.gistId || filename !== syncFilename() || token !== settings.token ||
@@ -954,7 +1046,7 @@ async function safeSync(action){
     if(id !== settings.gistId || filename !== syncFilename() || token !== settings.token){
       throw new Error('上传期间切换了同步配置');
     }
-    localStorage.setItem('kb_sync_at', JSON.stringify(data.updatedAt));
+    markSynced(data.updatedAt, revision);
     localStorage.setItem(SYNC_LOCK_KEY, 'false');
     syncConflictNotified = false;
     syncStatus('手机记录已上传并通过云端校验');
@@ -965,7 +1057,7 @@ async function safeSync(action){
       ? '上传结果尚未确认：' + error.message + '。请先点「检查本机与云端」。'
       : '同步检查或接收失败：' + error.message;
   }finally{
-    syncBusy = false;
+    finishSync();
     directSyncInfo();
   }
 }
@@ -978,26 +1070,36 @@ async function directSyncPublish(){
   if(prompt('确认以【这台设备】为最终版本，输入「电脑覆盖云端」：')!=='电脑覆盖云端')return;
   syncBusy=true;clearTimeout(syncTimer);store.set(SYNC_LOCK_KEY,true);
   try{
-    const data=collectData();let id=settings.gistId;
+    const data=collectData();
+    const revision=syncRevision;
+    let id=settings.gistId;
+    let payload;
     if(id){
       const old=await gistRequest('GET','/gists/'+id);
-      if(!old.files || !old.files[syncFilename()])throw new Error('原绑定 Gist 缺少 '+syncFilename()+'，已停止；不要创建另一个 Gist');
-      await gistRequest('PATCH','/gists/'+id,{files:{[syncFilename()]:{content:JSON.stringify(data)}}});
+      const file=old.files?.[syncFilename()];
+      if(!file)throw new Error('原绑定 Gist 缺少 '+syncFilename()+'，已停止；不要创建另一个 Gist');
+      let remoteTime=0;
+      try{ remoteTime=Number(JSON.parse(file.content)?.updatedAt)||0; }catch(error){}
+      data.updatedAt=Math.max(data.updatedAt,remoteTime+1,(Number(store.get('kb_sync_at',0))||0)+1);
+      payload=JSON.stringify(data);
+      await gistRequest('PATCH','/gists/'+id,{files:{[syncFilename()]:{content:payload}}});
     }else{
-      const g=await gistRequest('POST','/gists',{description:'bear-chat synced master',public:false,files:{[syncFilename()]:{content:JSON.stringify(data)}}});
+      payload=JSON.stringify(data);
+      const g=await gistRequest('POST','/gists',{description:'bear-chat synced master',public:false,files:{[syncFilename()]:{content:payload}}});
       id=g.id;
       if(!id)throw new Error('新 Gist 创建失败');
     }
     const checked=await directReadRemote(id,syncFilename());
-    if(!isChatPrefix(data.history,checked.history)||data.history.length!==checked.history.length||Number(checked.aff?.pts)!==Number(data.aff?.pts))
+    if(JSON.stringify(checked)!==payload)
       throw new Error('上传后的聊天条数、内容或好感度校验未通过，同步锁保持开启');
     settings.gistId=id;store.set('kb_settings',settings);
-    store.set('kb_sync_at',Number(checked.updatedAt)||Date.now());
+    markSynced(Number(checked.updatedAt)||Date.now(), revision);
     store.set(SYNC_LOCK_KEY,false);
+    if(revision !== syncRevision) retryPush(250);
     directSyncStatus('电脑上传并校验成功！共 '+checked.history.length+' 条；好感度 '+checked.aff.pts+'。\nGist ID：'+id+'\n请把这个 ID 填进手机的对应框，再点②。');
     syncStatus('电脑主版本已写入云端并解除本机同步锁');
   }catch(e){directSyncStatus('写入/核验失败：'+e.message+'。当前设备仍锁定，未自动执行恢复。');}
-  finally{syncBusy=false;directSyncInfo();}
+  finally{finishSync();directSyncInfo();}
 }
 async function directSyncReceive(){
   if(syncBusy){directSyncStatus('已有同步任务运行，请稍后再试');return;}
@@ -1017,7 +1119,7 @@ async function directSyncReceive(){
     syncStatus('手机已从电脑主版本恢复；本机同步锁已解除');
     location.reload();
   }catch(e){directSyncStatus('手机恢复失败：'+e.message+'。同步锁保持开启。');}
-  finally{syncBusy=false;directSyncInfo();}
+  finally{finishSync();directSyncInfo();}
 }
 async function restoreFromCloud(){
   if(syncLocked()){ syncStatus('存在云端分歧：为保护当前手机数据，已禁用直接恢复。请先保留两端备份。'); return; }
@@ -1050,9 +1152,10 @@ async function restoreFromCloud(){
 }
 
 function schedulePush(){
-  clearTimeout(syncTimer);
-  if(syncLocked()) return;
-  syncTimer = setTimeout(syncPush, 8000);
+  syncRevision++;
+  store.set(SYNC_PENDING_KEY, true);
+  syncRetryDelay = 8000;
+  retryPush(8000);
 }
 
 
@@ -1158,6 +1261,7 @@ function closeSettings(){
   document.getElementById('sheet').classList.remove('show');
 }
 function saveSettings(){
+  const saved = store.get('kb_settings', {});
   settings.name = document.getElementById('sName').value.trim();
   settings.uname = document.getElementById('sUname').value.trim() || '小闪';
   settings.url  = document.getElementById('sUrl').value.trim();
@@ -1167,8 +1271,10 @@ function saveSettings(){
   store.set('kb_settings', settings);
   applyName(); closeSettings();
   addSys('设置已保存');
-  schedulePush();
-  if(settings.token && !syncLocked()) syncPull();
+  if(['name','memo','milk'].some(key => settings[key] !== (saved[key] ?? (key === 'milk' ? 0 : '')))){
+    schedulePush();
+  }
+  resumeSync();
 }
 
 /* ===== 安全本地导入：不改云端、不改当前设备的私密 API 配置 ===== */
@@ -1265,7 +1371,7 @@ async function startNewStory(){
   history=[];aff={pts:0};settings.memo='';settings.memoryV2=emptyMemoryV2();store.set('kb_memory_signature','');
   settings.gistId=newGist.id;settings.syncFile='bear-chat-new-story.json';
   store.set('kb_chat',history);store.set('kb_aff',aff);store.set('kb_settings',settings);
-  store.set('kb_diaries',[]);store.set('kb_memo_at',0);store.set('kb_sync_at',newData.updatedAt);
+  store.set('kb_diaries',[]);store.set('kb_memo_at',0);markSynced(newData.updatedAt, syncRevision);
   store.set('kb_lastopen',Date.now());
   applyAff();renderAll();closeSettings();
   alert('新故事已经开始！旧故事备份保存在你刚下载的 JSON 文件里。手机端请用同一令牌点击「连接新故事」。');
@@ -1291,7 +1397,7 @@ async function joinNewStory(){
   const d=await response.json();
   if(!d||!Array.isArray(d.history)||!d.aff)throw new Error('云端数据格式不正确');
   settings.gistId=found.id;settings.syncFile='bear-chat-new-story.json';
-  applyRemote(d);store.set('kb_sync_at',d.updatedAt||Date.now());
+  saveSyncedStory(found.id,d);
   closeSettings();alert('已经连接到新故事，聊天和好感度已从云端载入。');location.reload();
  }catch(e){settings.token=oldToken;storyStatus('连接失败：'+e.message);}
 }
@@ -1317,8 +1423,16 @@ function applyName(){
 }
 
 let proactiveBusy = false;
-function fireProactive(){
+async function fireProactive(){
   if(proactiveBusy || document.hidden) return;
+  if(settings.token && !syncLocked() && navigator.onLine !== false){
+    if(syncBusy) return;
+    const beforePull = history;
+    const lengthBeforePull = history.length;
+    await syncPull();
+    if(proactiveBusy || document.hidden || syncBusy || syncLocked() ||
+      history !== beforePull || history.length !== lengthBeforePull) return;
+  }
   const lastTry = store.get('kb_last_proactive_attempt',0);
   if(Date.now()-lastTry < 30*60*1000) return;
   proactiveBusy = true;
@@ -1360,10 +1474,16 @@ document.getElementById('topAv').src = 'data:image/jpeg;base64,' + BEAR_AV;
 applyName();
 applyAff();
 renderAll();
-if(settings.token && !syncLocked()) setTimeout(syncPull, 250);
-document.addEventListener('visibilitychange', ()=>{
-  if(!document.hidden) syncPull();
-});
+function resumeSync(){
+  if(document.hidden || navigator.onLine === false || !settings.token || syncLocked()) return;
+  if(store.get(SYNC_PENDING_KEY, false)) retryPush(250);
+  void syncPull();
+}
+if(settings.token && !syncLocked()) setTimeout(resumeSync, 250);
+document.addEventListener('visibilitychange', resumeSync);
+window.addEventListener('focus', resumeSync);
+window.addEventListener('pageshow', event => { if(event.persisted) resumeSync(); });
+window.addEventListener('online', resumeSync);
 setInterval(()=>{
   if(!document.hidden) syncPull();
 }, 45000);
@@ -1419,7 +1539,8 @@ if('serviceWorker' in navigator){
     const s=JSON.parse(localStorage.getItem('kb_settings')||'{}');
     s.memo=trimMemo((s.memo||'')+'\n'+line);
     localStorage.setItem('kb_settings',JSON.stringify(s));
-    try{if(typeof settings!=='undefined'&&settings)settings.memo=s.memo;}catch(e){}
+    settings.memo=s.memo;
+    schedulePush();
   }
   mBtn.onclick=()=>{
     const t=prompt('把这句话刻进他的长期记忆（例：我怕打雷 / 我生日是X月X日 / 下周三要去复查）：');
